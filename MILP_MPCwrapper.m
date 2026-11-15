@@ -36,14 +36,18 @@ data_source = 'MAT2';   % 'THIWASCO' or 'MAT2'
 
 %% ---------------- configuration ----------------
 p = struct();
-p.PF        = 0.92;        % scalar power factor, used everywhere now (Step 5)
+p.PF        = 0.91;        % scalar power factor, used everywhere now (Step 5)
 p.dt        = 1;           % timestep (h)
 p.eta_ch    = 0.95;        % charge efficiency (ηch)
 p.eta_dis   = 0.95;        % discharge efficiency (ηdis)
 p.Ecap      = 1000;        % kWh, nominal battery capacity
-p.Emin      = 0.20*p.Ecap; % SOC floor 20%
-p.Emax      = 0.90*p.Ecap; % SOC ceiling 90%
-p.Pgrid_max = 2000;        % kW, contracted/physical grid import limit
+% Usable window. Defaults reproduce the old behaviour (20-90 % of nominal).
+% The MAT2 case below overrides them to match sizing_pso3.py exactly:
+%   usable range = soc_min..soc_max of (bat_fade x nominal capacity)
+p.bat_fade  = 1.00;        % mean-life capacity factor (sizing: bat_fade_avg = 0.90)
+p.soc_min   = 0.20;        % SOC floor   (sizing: soc_min = 0.15)
+p.soc_max   = 0.90;        % SOC ceiling (sizing: soc_max = 0.90)
+p.Pgrid_max = 803.1;        % kW, contracted/physical grid import limit
 p.CD        = 1100;        % KES/kVA, demand charge rate (CI1)
 p.rho       = 15;          % KES/kWh, linear penalty weight on overshoot s(t)
                             % (should sit above the tariff's peak rate so the
@@ -56,7 +60,7 @@ p.rho       = 15;          % KES/kWh, linear penalty weight on overshoot s(t)
 % 24-hour templates and can run for any length.
 switch upper(data_source)
   case 'THIWASCO'
-    p.Pch_max  = 5000;   p.Pdis_max = 5000;
+    p.Pch_max  = 2500;   p.Pdis_max = 2500;
     data_params = struct('Ppv_rated', 1457.6, 'Pload_base', 350, 'Pload_peak', 692.98, ...
                           'data_source', 'THIWASCO');
     T_horizon = 24;
@@ -64,17 +68,34 @@ switch upper(data_source)
     Ppeak_initial = 0;  % start the running peak from scratch
 
   case 'MAT2'
-    p.Pch_max  = 612.23;  p.Pdis_max = 612.23;   % PSO-sized inverter
-    p.Ecap     = 5000;    p.Emin = 0.20*p.Ecap;  p.Emax = 0.90*p.Ecap;  % PSO-sized battery
-    data_params = struct('Ppv_rated', 1360.61, 'Pload_base', 350, 'Pload_peak', 695, ...
-                          'data_source', 'MAT2', 'pv_day_type', 'clear');
+    p.Pch_max  = 112.1;  p.Pdis_max = 112.1;   % PSO-sized inverter
+    p.Ecap     = 414.1;                                   % PSO-sized battery (nominal kWh)
+    p.bat_fade = 0.90;  p.soc_min = 0.15;  p.soc_max = 0.90;   % same battery model as sizing_pso3.py
+    % PSO-sized PV. pv_derate = eta_pv*pv_losses*pv_deg_avg of sizing_pso3.py: the
+    % sizing counts only this share of the nameplate kWp x GTI/1000 as real output.
+    data_params = struct('Ppv_rated', 920.3, 'Pload_base', 350, 'Pload_peak', 695, ...
+                          'data_source', 'MAT2', 'pv_day_type', 'clear', ...
+                          'pv_derate', 0.95*0.97*0.94);
     T_horizon = 24;
     Nsim      = 72;     % 3 simulated days; the cyclic templates support any length
-    Ppeak_initial = 576; % PSO-derived target peak used as the starting floor (kW-equivalent)
+    Ppeak_initial = 0; % PSO-derived target peak used as the starting floor (kW-equivalent)
 
   otherwise
     error('MILP_MPCwrapper: bad_source', 'data_source must be ''THIWASCO'' or ''MAT2''.');
 end
+
+% Usable battery energy window, derived once from the settings above
+E_eff  = p.bat_fade * p.Ecap;      % effective (mean-life) capacity, kWh
+p.Emin = p.soc_min  * E_eff;
+p.Emax = p.soc_max  * E_eff;
+
+% Real-time rules applied when the MILP command meets the ACTUAL PV/load.
+% The MILP decides from noisy forecasts; these two rules stop the plant
+% from wasting solar that the forecast error hid:
+%   1) never discharge more than the actual net load needs
+%   2) if real PV is still left over, charge the battery with it
+use_realtime_rules = true;
+curtailment_target = 0.05;         % sizing_pso3.py curt_cap (5 % of PV)
 
 forecast_noise = 0.08; % 8% forecast error, similar order to the MAPE
                         % used for LMP forecasting in Wang et al. (2024)
@@ -98,7 +119,7 @@ Pcap_forecast   = Pcap_actual;
 
 %% ---------------- receding-horizon loop ----------------
 E_actual   = zeros(Nsim+1,1);
-E_actual(1) = 0.5*(p.Emin+p.Emax);
+E_actual(1) = p.Emin; %0.5*(p.Emin+p.Emax);
 
 Pgrid_actual   = zeros(Nsim,1);   % kW, active power from grid
 Pgrid_kVA_log  = zeros(Nsim,1);   % kVA, apparent power from grid
@@ -112,6 +133,9 @@ Ppeak_running = Ppeak_initial;
 
 fprintf('Running receding-horizon MILP EMS for %d hours ...\n', Nsim);
 for k = 1:Nsim
+    if mod(k - 1, 24) == 0 && k > 1
+        E_actual(k) = p.Emin;
+    end
     window = k : k+T_horizon-1;
 
     sol = EMS_MILP_Design( ...
@@ -127,6 +151,22 @@ for k = 1:Nsim
     Pdis_cmd = sol.Pdis(1);
     ych_log(k)  = sol.ych(1);
     ydis_log(k) = sol.ydis(1);
+
+    % --- real-time rules on the ACTUAL (not forecast) PV/load ---
+    if use_realtime_rules
+        if Pdis_cmd > 0
+            % rule 1: do not discharge into PV that would be curtailed anyway
+            Pdis_cmd = min(Pdis_cmd, max(Pload_actual(k) - Ppv_actual(k), 0));
+        end
+        if Pdis_cmd < 1e-9
+            % rule 2: absorb leftover real PV, within inverter power and free energy room
+            left = Ppv_actual(k) - Pload_actual(k) - Pch_cmd;
+            if left > 0
+                room = (p.Emax - E_actual(k)) / (p.eta_ch*p.dt);
+                Pch_cmd = Pch_cmd + max(min([left, p.Pch_max - Pch_cmd, room]), 0);
+            end
+        end
+    end
 
     % --- real power balance using the ACTUAL (not forecast) PV/load ---
     Pgrid_needed = Pload_actual(k) - Ppv_actual(k) - Pdis_cmd + Pch_cmd;
@@ -151,20 +191,26 @@ end
 fprintf('Done.\n\n');
 
 %% ---------------- SCD / mutual-exclusivity confirmation (Step 4) ----------------
-n_idle    = sum(ych_log == 0 & ydis_log == 0);
-n_charge  = sum(ych_log == 1 & ydis_log == 0);
-n_dis     = sum(ych_log == 0 & ydis_log == 1);
-n_both    = sum(ych_log == 1 & ydis_log == 1);   % must always be 0
+tol = 1e-3;
 
-fprintf('=================== SCD / MUTUAL-EXCLUSIVITY CHECK ===================\n');
-fprintf('Idle hours (both 0, battery doing nothing):      %d\n', n_idle);
-fprintf('Charging hours (ych=1, ydis=0):                  %d\n', n_charge);
-fprintf('Discharging hours (ych=0, ydis=1):                %d\n', n_dis);
-fprintf('Simultaneous charge+discharge hours (must be 0): %d\n', n_both);
-assert(n_both == 0, 'MILP_MPCwrapper_unified:SCD_violation', ...
-    'Simultaneous charging and discharging occurred -- this should be impossible.');
-fprintf('CONFIRMED: charge and discharge were never both 1 in the same hour.\n');
-fprintf('========================================================================\n\n');
+is_charging    = Pch_cmd_log > tol;
+is_discharging = Pdis_cmd_log > tol;
+
+n_charge = sum(is_charging & ~is_discharging);
+n_dis    = sum(~is_charging & is_discharging);
+n_idle   = sum(~is_charging & ~is_discharging);
+n_both   = sum(is_charging & is_discharging); % Must always be 0
+
+fprintf('=================== BESS OPERATIONAL DURATION / SCD CHECK ===================\n');
+fprintf('Idle hours (battery doing nothing):               %d hrs (%.1f%%)\n', n_idle, 100*n_idle/Nsim);
+fprintf('Charging hours (Pch > 0, Pdis = 0):              %d hrs (%.1f%%)\n', n_charge, 100*n_charge/Nsim);
+fprintf('Discharging hours (Pch = 0, Pdis > 0):            %d hrs (%.1f%%)\n', n_dis, 100*n_dis/Nsim);
+fprintf('Simultaneous charge+discharge hours (must be 0): %d hrs\n', n_both);
+
+assert(n_both == 0, 'MILP_MPCwrapper:SCD_violation', ...
+    'Simultaneous charging and discharging occurred -- check solver formulation!');
+fprintf('CONFIRMED: Charge and discharge were mutually exclusive in all time steps.\n');
+fprintf('==============================================================================\n\n');
 
 %% ---------------- cost accounting (proposed system) ----------------
 lambda_win = lambda_actual(1:Nsim);
@@ -209,6 +255,12 @@ fprintf('Share of load served by PV+BESS: %.1f%%\n', 100*served_pv_bess);
 fprintf('Total available solar generation: %.1f kWh\n', total_pv_kwh);
 fprintf('Total curtailed (wasted) solar:   %.1f kWh\n', total_curtailed_kwh);
 fprintf('Solar energy utilization rate:    %.1f%%\n', solar_utilization_rate);
+curt_frac = total_curtailed_kwh / max(total_pv_kwh, eps);
+if curt_frac <= curtailment_target + 1e-9
+    fprintf('Curtailment %.2f%% of PV  <=  sizing target %.0f%%   -> OK\n', 100*curt_frac, 100*curtailment_target);
+else
+    fprintf('Curtailment %.2f%% of PV  >   sizing target %.0f%%   -> ABOVE TARGET\n', 100*curt_frac, 100*curtailment_target);
+end
 fprintf('====================================================================================\n');
 
 %% ---------------- plots ----------------
@@ -226,9 +278,9 @@ legend('Charge','Discharge (negative)','Location','best');
 ylabel('kW'); title('Battery Charge/Discharge Command'); grid on;
 
 subplot(4,1,3);
-plot(t, 100*E_actual(1:Nsim)/p.Ecap, 'm-', 'LineWidth', 1.3);
-yline(100*p.Emin/p.Ecap,'k:'); yline(100*p.Emax/p.Ecap,'k:');
-ylabel('SOC (%)'); title('Battery State of Charge'); grid on;
+plot(t, 100*E_actual(1:Nsim)/E_eff, 'm-', 'LineWidth', 1.3);
+yline(100*p.Emin/E_eff,'k:'); yline(100*p.Emax/E_eff,'k:');
+ylabel('SOC (% of effective capacity)'); title('Battery State of Charge'); grid on;
 
 subplot(4,1,4);
 area(t, curtailed, 'FaceColor', [0.85 0.33 0.10], 'FaceAlpha', 0.6, 'EdgeColor', 'r');
@@ -249,13 +301,14 @@ subplot(1,2,2);
 bar(cats, [base.total_cost, total_cost_ems]);
 ylabel('KES'); title('Total Cost Comparison'); grid on;
 
-% ---- solar vs grid active power over the simulated window ----
+% ---- solar vs grid active power vs load over the simulated window ----
 figure('Name','Solar vs Grid Power');
 plot(t, Ppv_actual(1:Nsim), 'Color', [0.93 0.69 0.13], 'LineWidth', 1.3); hold on;
 plot(t, Pgrid_actual, 'b-', 'LineWidth', 1.3);
-legend('Solar (PV) power','Grid (active) power','Location','best');
+plot(t, Pload_actual(1:Nsim), 'k', 'LineWidth', 1.3);
+legend('Solar (PV) power','Grid (active) power','Load power','Location','best');
 xlabel('Hour'); ylabel('kW');
-title(sprintf('Solar vs. Grid Active Power (%s)', data_source)); grid on;
+title(sprintf('Solar vs. Grid Active Power vs. Load (%s)', data_source)); grid on;
 
 %% ---------------- export for Simscape (Section 3.5) ----------------
 ts_Pgrid = timeseries(Pgrid_actual, t*3600, 'Name','Pgrid_EMS');

@@ -58,6 +58,11 @@ function [Ppv, Pload, lambda, Pcap, Papparent_meas] = EMS_input_data2(N, params)
 %                     default 1360.61 if omitted)
 %     .pv_day_type  - 'clear' (default) | 'cloudy'/'overcast' |
 %                     'partlycloudy'/'mixed' -- which GTI template to use
+%     .pv_derate    - dimensionless factor applied to the PV output so the
+%                     simulated PV matches the PV MODEL OF THE SIZING ALGORITHM
+%                     (sizing_pso3.py: eta_pv * pv_losses * pv_deg_avg =
+%                     0.95*0.97*0.94 = 0.8662). Default 1 = nameplate output,
+%                     i.e. the behaviour of the earlier version of this file.
 %     .Pload_base   - kW, constant baseload. For 'THIWASCO' this is
 %                     used ONLY for the Pcap floor fallback (the CSV
 %                     load is already total, so no offset is added to
@@ -116,11 +121,15 @@ function [Ppv, Pload, lambda, Pcap, Papparent_meas] = EMS_input_data2(N, params)
             gti_profile = pvdata.clearDay;
     end
 
-    Ppv_rated = 1360.61;   % kWp, default; override via params.Ppv_rated
+    Ppv_rated = 901;   % kWp, default; override via params.Ppv_rated
     if isfield(params, 'Ppv_rated') && ~isempty(params.Ppv_rated)
         Ppv_rated = params.Ppv_rated;
     end
-    Ppv = Ppv_rated .* (gti_profile(hod_idx) ./ 1000);   % GTI [W/m^2] -> kW
+    pv_derate = 1.0;   % 1 = nameplate (old behaviour); pass 0.8662 to match sizing_pso3.py
+    if isfield(params, 'pv_derate') && ~isempty(params.pv_derate)
+        pv_derate = params.pv_derate;
+    end
+    Ppv = Ppv_rated .* pv_derate .* (gti_profile(hod_idx) ./ 1000);   % GTI [W/m^2] -> kW
     Ppv = Ppv(:);
 
     % ---- 2. Load + tariff: dataset-specific ----
@@ -145,7 +154,7 @@ function [Ppv, Pload, lambda, Pcap, Papparent_meas] = EMS_input_data2(N, params)
         lambda = lambda + fcc_ferfa_adder;
 
       case 'MAT2'
-        load_col = 1;
+        load_col = 2;
         if isfield(params, 'load_col') && ~isempty(params.load_col)
             load_col = params.load_col;
         end

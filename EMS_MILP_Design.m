@@ -39,7 +39,47 @@ function sol = EMS_MILP_Design(Ppv, Pload, lambda, Pcap, E0, Ppeak_floor, p)
 %   Ppeak    : scalar, the horizon's tracked peak APPARENT demand (kVA)
 %   exitflag, fval : intlinprog diagnostics
 
-    T   = length(Ppv);
+   %  % Force all forecasts to column vectors
+   %  Ppv    = Ppv(:);
+   %  Pload  = Pload(:);
+   %  lambda = lambda(:);
+   %  Pcap   = Pcap(:);
+   % 
+   %  T   = length(Ppv);
+   % % Ensure Pcap is always shaped as a T x 1 column vector
+   %  if isscalar(Pcap)
+   %      Pcap = repmat(Pcap, T, 1);
+   %  elseif length(Pcap) < T
+   %      Pcap = repmat(Pcap(1), T, 1);
+   %  else
+   %      Pcap = Pcap(1:T);
+   %      Pcap = Pcap(:);
+   %  end
+
+   % Force all forecasts to column vectors
+    Ppv    = Ppv(:);
+    Pload  = Pload(:);
+    lambda = lambda(:);
+    Pcap   = Pcap(:);
+
+    % Enforce prediction horizon truncation (M = 24)
+    M = 24; 
+    Ppv    = Ppv(1:min(M, end));
+    Pload  = Pload(1:min(M, end));
+    lambda = lambda(1:min(M, end));
+
+     T = length(Ppv);
+
+    % Ensure Pcap is always shaped as a T x 1 column vector
+    if isscalar(Pcap)
+        Pcap = repmat(Pcap, T, 1);
+    elseif length(Pcap) < T
+        Pcap = repmat(Pcap(1), T, 1);
+    else
+        Pcap = Pcap(1:T);
+        Pcap = Pcap(:);
+    end
+
     dt  = p.dt;
 
     % ---------------- variable layout ----------------
@@ -60,7 +100,10 @@ function sol = EMS_MILP_Design(Ppv, Pload, lambda, Pcap, E0, Ppeak_floor, p)
     f(idxPg) = lambda(:) * dt;
     f(idxS)  = p.rho;
     f(idxPk) = p.CD;
-    % f(idxCurt) intentionally left at 0
+    f(idxCurt); %intentionally left at 0
+
+    % rho_curt = 1e-4; 
+    % f(idxCurt) = rho_curt * ones(T, 1);
 
     % ---------------- equality constraints ----------------
     nEq  = 2*T;
@@ -137,13 +180,18 @@ function sol = EMS_MILP_Design(Ppv, Pload, lambda, Pcap, E0, Ppeak_floor, p)
     % ---------------- bounds ----------------
     lb = zeros(nvar,1);
     ub = inf(nvar,1);
-    ub(idxPg)   = p.Pgrid_max;
+    % ub(idxPg)   = p.Pgrid_max;
+    ub(idxPg) = max(p.Pgrid_max, max(Pload(:))); %Set upper bound for grid draw high enough
     ub(idxPch)  = p.Pch_max;
     ub(idxPd)   = p.Pdis_max;
     lb(idxE)    = p.Emin;
     ub(idxE)    = p.Emax;
+    % RELAXATION: Allow final hour of the horizon to utilize full discharge flexibly
+    lb(idxE(T)) = p.Emin;
+
     ub(idxYch)  = 1;  ub(idxYd) = 1;
-    ub(idxCurt) = Ppv(:);        % can't curtail more solar than was ever generated
+    %ub(idxCurt) = Ppv(:);        % can't curtail more solar than was ever generated
+    ub(idxCurt) = max(0, Ppv(:));  %Ensure curtailment bound is non-negative
     lb(idxPk)   = Ppeak_floor;
 
     % Force the battery idle during off-peak hours. Portable heuristic:
@@ -151,12 +199,15 @@ function sol = EMS_MILP_Design(Ppv, Pload, lambda, Pcap, E0, Ppeak_floor, p)
     % already-surcharged tariff), this simply never triggers -- that's
     % correct behaviour, not a bug, since such a dataset has no
     % off-peak discount to exploit in the first place.
+    
     is_offpeak = lambda(:) < 10;
     ub(idxYch(is_offpeak)) = 0;
     ub(idxYd(is_offpeak))  = 0;
 
+
     intcon = [idxYch, idxYd];
 
+   
     % ---------------- solve ----------------
     opts = optimoptions('intlinprog', 'Display', 'off');
     [x, fval, exitflag] = intlinprog(f, intcon, A, b, Aeq, beq, lb, ub, opts);
@@ -165,10 +216,18 @@ function sol = EMS_MILP_Design(Ppv, Pload, lambda, Pcap, E0, Ppeak_floor, p)
     if isempty(x)
         warning('EMS_MILP_Design_unified:infeasible', ...
             'MILP returned no solution (exitflag=%d). Check Pcap/rho/limits.', exitflag);
-        sol.exitflag = exitflag; sol.fval = NaN;
-        sol.Pgrid = nan(T,1); sol.Pch = nan(T,1); sol.Pdis = nan(T,1);
-        sol.E = nan(T,1); sol.s = nan(T,1); sol.Ppeak = NaN;
-        sol.ych = nan(T,1); sol.ydis = nan(T,1); sol.Pcurt = nan(T,1);
+      
+        sol.Pgrid = nan(T,1); 
+        sol.Pch = nan(T,1); 
+        sol.Pdis = nan(T,1);
+        sol.E = nan(T,1); 
+        sol.s = nan(T,1); 
+        sol.Pcurt = nan(T,1);
+        sol.ych = nan(T,1); 
+        sol.ydis = nan(T,1); 
+        sol.Ppeak = NaN;
+        sol.exitflag = exitflag; 
+        sol.fval = NaN;
         return
     end
     sol.Pgrid = x(idxPg);

@@ -31,22 +31,33 @@
 clear; clc; close all;
 
 %% ================= THE SWITCH: pick a dataset =================
-data_source = 'MAT2';   % 'THIWASCO' or 'MAT2'
+% Set to 'THIWASCO', 'MAT2', or any Mendeley CSV filename
+% (e.g., 'Reference-Hospital.csv', 'Commercial-Wastewater Treatment Plant.csv')
+data_source = 'THIWASCO';
+% ======================================================================
+
+if endsWith(data_source, '.csv', 'IgnoreCase', true)
+    switch_mode = 'MENDELEY';
+    mend_file   = data_source;
+else
+    switch_mode = upper(data_source);   % 'THIWASCO' or 'MAT2'
+    mend_file   = '';
+end
 % ======================================================================
 
 %% ---------------- configuration ----------------
 p = struct();
-p.PF        = 0.91;        % scalar power factor, used everywhere now (Step 5)
+p.PF        = 0.93;        % scalar power factor, used everywhere now (Step 5)
 p.dt        = 1;           % timestep (h)
-p.eta_ch    = 0.95;        % charge efficiency (ηch)
-p.eta_dis   = 0.95;        % discharge efficiency (ηdis)
-p.Ecap      = 1000;        % kWh, nominal battery capacity
+p.eta_ch    = 0.94;        % charge efficiency (ηch)
+p.eta_dis   = 0.94;        % discharge efficiency (ηdis)
+p.Ecap      = 400;        % kWh, nominal battery capacity
 % Usable window. Defaults reproduce the old behaviour (20-90 % of nominal).
 % The MAT2 case below overrides them to match sizing_pso3.py exactly:
 %   usable range = soc_min..soc_max of (bat_fade x nominal capacity)
-p.bat_fade  = 1.00;        % mean-life capacity factor (sizing: bat_fade_avg = 0.90)
-p.soc_min   = 0.20;        % SOC floor   (sizing: soc_min = 0.15)
-p.soc_max   = 0.90;        % SOC ceiling (sizing: soc_max = 0.90)
+p.bat_fade  = 0.90;        % mean-life capacity factor (sizing: bat_fade_avg = 0.90)
+p.soc_min   = 0.10;        % SOC floor   (sizing: soc_min = 0.15)
+p.soc_max   = 0.95;        % SOC ceiling (sizing: soc_max = 0.90)
 p.Pgrid_max = 803.1;        % kW, contracted/physical grid import limit
 p.CD        = 1100;        % KES/kVA, demand charge rate (CI1)
 p.rho       = 15;          % KES/kWh, linear penalty weight on overshoot s(t)
@@ -58,30 +69,55 @@ p.rho       = 15;          % KES/kWh, linear penalty weight on overshoot s(t)
 % differ by source: THIWASCO is a FIXED real 168-hour week (no
 % extrapolation beyond real data), while MAT2's profiles are cyclic
 % 24-hour templates and can run for any length.
-switch upper(data_source)
+switch switch_mode
   case 'THIWASCO'
     p.Pch_max  = 2500;   p.Pdis_max = 2500;
     data_params = struct('Ppv_rated', 1457.6, 'Pload_base', 350, 'Pload_peak', 692.98, ...
-                          'data_source', 'THIWASCO');
+                          'data_source', 'THIWASCO', ...
+                          'pv_day_type', {{'clear', 'clear', 'clear'}}, ...
+                          'pv_derate', 0.95*0.97*0.94);
     T_horizon = 24;
     Nsim      = 145;    % Nsim + T_horizon - 1 = 168, the full real week
     Ppeak_initial = 0;  % start the running peak from scratch
 
   case 'MAT2'
-    p.Pch_max  = 112.1;  p.Pdis_max = 112.1;   % PSO-sized inverter
-    p.Ecap     = 414.1;                                   % PSO-sized battery (nominal kWh)
+    p.Pch_max  = 31.2;  p.Pdis_max = 31.2;   % PSO-sized inverter
+    p.Ecap     = 31.2;                                   % PSO-sized battery (nominal kWh)
     p.bat_fade = 0.90;  p.soc_min = 0.15;  p.soc_max = 0.90;   % same battery model as sizing_pso3.py
     % PSO-sized PV. pv_derate = eta_pv*pv_losses*pv_deg_avg of sizing_pso3.py: the
     % sizing counts only this share of the nameplate kWp x GTI/1000 as real output.
-    data_params = struct('Ppv_rated', 920.3, 'Pload_base', 350, 'Pload_peak', 695, ...
-                          'data_source', 'MAT2', 'pv_day_type', 'clear', ...
-                          'pv_derate', 0.95*0.97*0.94);
+    % data_params = struct('Ppv_rated', 920.3, 'Pload_base', 350, 'Pload_peak', 695, ...
+    %                       'data_source', 'MAT2', 'pv_day_type', 'clear', ...
+    %                       'pv_derate', 0.95*0.97*0.94);
+
+    data_params = struct('Ppv_rated', 834.75, 'Pload_base', 350, 'Pload_peak', 695, ...
+                     'data_source', 'MAT2', ...
+                     'pv_day_type', {{'clear', 'clear', 'clear'}}, ...
+                     'pv_derate', 0.95*0.97*0.94);
     T_horizon = 24;
     Nsim      = 72;     % 3 simulated days; the cyclic templates support any length
     Ppeak_initial = 0; % PSO-derived target peak used as the starting floor (kW-equivalent)
 
-  otherwise
-    error('MILP_MPCwrapper: bad_source', 'data_source must be ''THIWASCO'' or ''MAT2''.');
+    case 'MENDELEY'
+    p.Pch_max  = 200;  p.Pdis_max =200;   % PSO-sized inverter
+    p.Ecap     = 400;                      % PSO-sized battery (nominal kWh)
+    p.bat_fade = 0.90;  p.soc_min = 0.15;  p.soc_max = 0.90;
+
+    data_params = struct('Ppv_rated', 860, 'Pload_base', 1e-6, 'Pload_peak', 1000, ...
+                         'data_source', 'MENDELEY', ...
+                         'mendeley_file', mend_file, ...
+                         'start_hour', 1, ...
+                         'load_scale', 1.0, ...
+                         'pv_day_type', {{'clear', 'clear', 'clear'}}, ...
+                         'pv_derate', 0.95*0.97*0.94);
+
+    T_horizon = 24;
+    Nsim      = 72;     % 3 simulated days (72 hours)
+    Ppeak_initial = 0;
+   
+    otherwise
+    error('MILP_MPCwrapper:bad_source', ...
+        'data_source must be ''THIWASCO'', ''MAT2'', or ''MENDELEY''.');
 end
 
 % Usable battery energy window, derived once from the settings above
@@ -95,7 +131,7 @@ p.Emax = p.soc_max  * E_eff;
 %   1) never discharge more than the actual net load needs
 %   2) if real PV is still left over, charge the battery with it
 use_realtime_rules = true;
-curtailment_target = 0.05;         % sizing_pso3.py curt_cap (5 % of PV)
+curtailment_target = 0.08;         % sizing_pso3.py curt_cap (5 % of PV)
 
 forecast_noise = 0.08; % 8% forecast error, similar order to the MAPE
                         % used for LMP forecasting in Wang et al. (2024)
@@ -120,6 +156,7 @@ Pcap_forecast   = Pcap_actual;
 %% ---------------- receding-horizon loop ----------------
 E_actual   = zeros(Nsim+1,1);
 E_actual(1) = p.Emin; %0.5*(p.Emin+p.Emax);
+% E_actual(1) = 0.5*(p.Emin + p.Emax);
 
 Pgrid_actual   = zeros(Nsim,1);   % kW, active power from grid
 Pgrid_kVA_log  = zeros(Nsim,1);   % kVA, apparent power from grid
@@ -133,9 +170,9 @@ Ppeak_running = Ppeak_initial;
 
 fprintf('Running receding-horizon MILP EMS for %d hours ...\n', Nsim);
 for k = 1:Nsim
-    if mod(k - 1, 24) == 0 && k > 1
-        E_actual(k) = p.Emin;
-    end
+    % if mod(k - 1, 24) == 0 && k > 1
+    %     E_actual(k) = p.Emin;
+    % end
     window = k : k+T_horizon-1;
 
     sol = EMS_MILP_Design( ...
@@ -227,6 +264,15 @@ else
     fprintf('Baseline peak is a PF-based ESTIMATE (%s has no measured kVA column).\n', data_source);
 end
 
+%% ---------------- EMS OFF (uncontrolled PV + load, battery idle) ----------------
+Pgrid_off    = max(Pload_actual(1:Nsim) - Ppv_actual(1:Nsim), 0);
+Pgrid_kVA_off = Pgrid_off / p.PF;
+Ppeak_off    = max([Ppeak_initial; Pgrid_kVA_off]);
+
+energy_cost_off = sum(lambda_win .* Pgrid_off .* p.dt);
+demand_cost_off = p.CD * Ppeak_off;
+total_cost_off  = energy_cost_off + demand_cost_off;
+
 %% ---------------- summary metrics ----------------
 pct_reduction = 100*(base.total_cost - total_cost_ems)/base.total_cost;
 par_ems  = max(Pgrid_kVA_log)/mean(Pgrid_kVA_log);
@@ -290,16 +336,29 @@ title(sprintf('Solar Curtailment (Total Wasted: %.1f kWh | Utilization: %.1f%%)'
 grid on;
 
 % ---- cost comparison bar charts (Baseline vs Proposed EMS) ----
+% figure('Name','Cost Comparison');
+% cats = categorical({'Baseline','Proposed EMS'}, {'Baseline','Proposed EMS'});
+% 
+% subplot(1,2,1);
+% bar(cats, [base.energy_cost, energy_cost_ems]);
+% ylabel('KES'); title('Energy Cost Comparison'); grid on;
+% 
+% subplot(1,2,2);
+% bar(cats, [base.total_cost, total_cost_ems]);
+% ylabel('KES'); title('Total Cost Comparison'); grid on;
+
+% ---- cost comparison bar charts (Grid-only vs EMS OFF vs EMS ON) ----
 figure('Name','Cost Comparison');
-cats = categorical({'Baseline','Proposed EMS'}, {'Baseline','Proposed EMS'});
+cats = categorical({'Grid-only', 'EMS OFF', 'EMS ON'}, ...
+                   {'Grid-only', 'EMS OFF', 'EMS ON'});
 
 subplot(1,2,1);
-bar(cats, [base.energy_cost, energy_cost_ems]);
-ylabel('KES'); title('Energy Cost Comparison'); grid on;
+bar(cats, [base.energy_cost, energy_cost_off, energy_cost_ems]);
+ylabel('KES'); title('Energy cost'); grid on;
 
 subplot(1,2,2);
-bar(cats, [base.total_cost, total_cost_ems]);
-ylabel('KES'); title('Total Cost Comparison'); grid on;
+bar(cats, [base.total_cost, total_cost_off, total_cost_ems]);
+ylabel('KES'); title('Total bill (energy + demand)'); grid on;
 
 % ---- solar vs grid active power vs load over the simulated window ----
 figure('Name','Solar vs Grid Power');

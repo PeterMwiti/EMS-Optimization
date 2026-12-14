@@ -104,32 +104,73 @@ function [Ppv, Pload, lambda, Pcap, Papparent_meas] = EMS_input_data2(N, params)
     end
     pvdata = load(mat_path);
 
-    day_type = 'clear';
+    % day_type = 'clear';
+    % if isfield(params, 'pv_day_type') && ~isempty(params.pv_day_type)
+    %     day_type = params.pv_day_type;
+    % end
+    % switch lower(day_type)
+    %     case 'clear'
+    %         gti_profile = pvdata.clearDay;
+    %     case {'cloudy', 'overcast'}
+    %         gti_profile = pvdata.cloudyDay;
+    %     case {'partlycloudy', 'partly_cloudy', 'mixed'}
+    %         gti_profile = pvdata.partlyCloudyDay;
+    %     otherwise
+    %         warning('EMS_input_data_unified:bad_day_type', ...
+    %             'Unrecognized pv_day_type "%s". Defaulting to "clear".', day_type);
+    %         gti_profile = pvdata.clearDay;
+    % end
+    % 
+    % Ppv_rated = 901;   % kWp, default; override via params.Ppv_rated
+    % if isfield(params, 'Ppv_rated') && ~isempty(params.Ppv_rated)
+    %     Ppv_rated = params.Ppv_rated;
+    % end
+    % pv_derate = 1.0;   % 1 = nameplate (old behaviour); pass 0.8662 to match sizing_pso3.py
+    % if isfield(params, 'pv_derate') && ~isempty(params.pv_derate)
+    %     pv_derate = params.pv_derate;
+    % end
+    % Ppv = Ppv_rated .* pv_derate .* (gti_profile(hod_idx) ./ 1000);   % GTI [W/m^2] -> kW
+    % Ppv = Ppv(:);
+
+    day_types = {'clear'};
     if isfield(params, 'pv_day_type') && ~isempty(params.pv_day_type)
-        day_type = params.pv_day_type;
-    end
-    switch lower(day_type)
-        case 'clear'
-            gti_profile = pvdata.clearDay;
-        case {'cloudy', 'overcast'}
-            gti_profile = pvdata.cloudyDay;
-        case {'partlycloudy', 'partly_cloudy', 'mixed'}
-            gti_profile = pvdata.partlyCloudyDay;
-        otherwise
-            warning('EMS_input_data_unified:bad_day_type', ...
-                'Unrecognized pv_day_type "%s". Defaulting to "clear".', day_type);
-            gti_profile = pvdata.clearDay;
+        if iscell(params.pv_day_type) || (isstring(params.pv_day_type) && numel(params.pv_day_type) > 1)
+            day_types = cellstr(params.pv_day_type);
+        else
+            day_types = {char(params.pv_day_type)};
+        end
     end
 
     Ppv_rated = 901;   % kWp, default; override via params.Ppv_rated
     if isfield(params, 'Ppv_rated') && ~isempty(params.Ppv_rated)
         Ppv_rated = params.Ppv_rated;
     end
-    pv_derate = 1.0;   % 1 = nameplate (old behaviour); pass 0.8662 to match sizing_pso3.py
+    pv_derate = 1.0;
     if isfield(params, 'pv_derate') && ~isempty(params.pv_derate)
         pv_derate = params.pv_derate;
     end
-    Ppv = Ppv_rated .* pv_derate .* (gti_profile(hod_idx) ./ 1000);   % GTI [W/m^2] -> kW
+
+    gti_series = zeros(N, 1);
+    for t = 1:N
+        d = floor((t - 1) / 24) + 1;
+        % If N_total > 72 (e.g., N_total = 95 for the 24h look-ahead), cycle or hold last day:
+        dt_name = day_types{min(d, numel(day_types))};   % holds Day 3 ('partlyCloudy') for hours 73..95
+        switch lower(dt_name)
+            case 'clear'
+                prof = pvdata.clearDay;
+            case {'cloudy', 'overcast'}
+                prof = pvdata.cloudyDay;
+            case {'partlycloudy', 'partly_cloudy', 'mixed'}
+                prof = pvdata.partlyCloudyDay;
+            otherwise
+                warning('EMS_input_data2:bad_day_type', ...
+                    'Unrecognized pv_day_type "%s". Defaulting to "clear".', dt_name);
+                prof = pvdata.clearDay;
+        end
+        gti_series(t) = prof(hod_idx(t));
+    end
+
+    Ppv = Ppv_rated .* pv_derate .* (gti_series ./ 1000);   % GTI [W/m^2] -> kW
     Ppv = Ppv(:);
 
     % ---- 2. Load + tariff: dataset-specific ----
@@ -173,9 +214,60 @@ function [Ppv, Pload, lambda, Pcap, Papparent_meas] = EMS_input_data2(N, params)
         lambda = pvdata.costData(hod_idx);
         lambda = lambda(:);
 
-      otherwise
+       case 'MENDELEY'
+        if ~isfield(params, 'mendeley_file') || isempty(params.mendeley_file)
+            error('EMS_input_data2:missing_mendeley_file', ...
+                'Specify params.mendeley_file (e.g., ''Commercial-Wastewater Treatment Plant.csv'').');
+        end
+        base_dir  = fileparts(mfilename('fullpath'));
+        sub_path  = fullfile(base_dir, 'MENDELEY', params.mendeley_file);
+        root_path = fullfile(base_dir, params.mendeley_file);
+        if exist(sub_path, 'file')
+            csv_path = sub_path;
+        elseif exist(root_path, 'file')
+            csv_path = root_path;
+        else
+            error('EMS_input_data2:missing_csv', ...
+                'Could not find "%s" in "%s" or "%s".', ...
+                params.mendeley_file, fullfile(base_dir, 'MENDELEY'), base_dir);
+        end
+        T_tbl = readtable(csv_path, 'VariableNamingRule', 'preserve');
+
+        if ismember('power[kW]', T_tbl.Properties.VariableNames)
+            raw_load = T_tbl.('power[kW]');
+        else
+            raw_load = T_tbl{:, 1};
+        end
+        raw_load = raw_load(:);
+
+        load_scale = 1.0;
+        if isfield(params, 'load_scale') && ~isempty(params.load_scale)
+            load_scale = params.load_scale;
+        end
+        load_full = raw_load * load_scale;
+
+        start_hr = 1;
+        if isfield(params, 'start_hour') && ~isempty(params.start_hour)
+            start_hr = params.start_hour;
+        end
+        end_hr = start_hr + N - 1;
+        if end_hr > numel(load_full)
+            error('EMS_input_data2:out_of_range', ...
+                'Requested hours %d..%d exceed dataset length (%d).', start_hr, end_hr, numel(load_full));
+        end
+
+        Pload = load_full(start_hr:end_hr);
+        Papparent_meas = [];
+
+        hod_win = mod((start_hr-1):(end_hr-1), 24);
+        peak_hours = (hod_win >= 6) & (hod_win < 22);
+        lambda = zeros(N, 1);
+        lambda(peak_hours)  = 13.44;
+        lambda(~peak_hours) = 6.72;
+
+        otherwise
         error('EMS_input_data2:bad_source', ...
-            'Unknown params.data_source "%s" -- use ''THIWASCO'' or ''MAT2''.', data_source);
+            'Unknown params.data_source "%s" -- use ''THIWASCO'', ''MAT2'', or ''MENDELEY''.', data_source);
     end
 
     % ---- 3. Soft planned-draw ceiling P_cap(t) (same rule, either source) ----
